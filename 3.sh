@@ -1,293 +1,204 @@
 #!/bin/ash
-# Cloudflare Tunnel + VLESS+WS / XHTTP / NaiveProxy 一鍵安裝
-# 需以 root 執行，且已成功安裝 cloudflared tunnel
-# 支援自動讀取 /etc/cloudflared/tunnel.info 狀態檔
-
+# ================================================
+# Cloudflare Tunnel + Xray (VLESS+WS+TLS) 一鍵安裝
+# Alpine Linux / OpenRC
+# 執行方式: sh cf-xray-setup.sh
+# ================================================
 set -e
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+# ========== 顏色輸出 ==========
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
 log()   { echo -e "${GREEN}[INFO]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
 error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
+# ========== 互動輸入 ==========
 echo -e "${BLUE}============================================${NC}"
-echo -e "${BLUE}  VLESS+WS / XHTTP / NaiveProxy 一鍵安裝   ${NC}"
+echo -e "${BLUE}  CF Tunnel + Xray VLESS+WS+TLS 安裝 (Alpine) ${NC}"
 echo -e "${BLUE}============================================${NC}"
-
-# ========== 0. 檢查前置條件 ==========
-[ ! -x /usr/bin/cloudflared ] && error "cloudflared 未安裝，請先執行 argo.sh"
-[ ! -f /etc/cloudflared/config.yml ] && error "找不到 /etc/cloudflared/config.yml，請先完成 Tunnel 安裝"
-
-# ========== 1. 讀取 Tunnel 資訊（優先狀態檔，其次 config.yml）==========
-INFO_FILE=/etc/cloudflared/tunnel.info
-SAVED_DOMAIN=""
-if [ -f "$INFO_FILE" ]; then
-    . "$INFO_FILE"
-    log "偵測到狀態檔，已載入安裝資訊"
-    # 若狀態檔缺 TUNNEL_ID，從 config.yml 補抓
-    [ -z "$TUNNEL_ID" ] && TUNNEL_ID=$(grep -E '^tunnel:' /etc/cloudflared/config.yml | awk '{print $2}' | head -1)
-    [ -z "$CRED_FILE" ] && CRED_FILE=$(grep -E '^credentials-file:' /etc/cloudflared/config.yml | awk '{print $2}' | head -1)
-    # 從 PUBLIC_HOSTNAME 推算主網域
-    [ -z "$ROOT_DOMAIN" ] && [ -n "$PUBLIC_HOSTNAME" ] && ROOT_DOMAIN=${PUBLIC_HOSTNAME#*.}
-    SAVED_DOMAIN="$ROOT_DOMAIN"
-else
-    log "未找到狀態檔，從 config.yml 讀取 Tunnel 資訊"
-    TUNNEL_ID=$(grep -E '^tunnel:' /etc/cloudflared/config.yml | awk '{print $2}' | head -1)
-    CRED_FILE=$(grep -E '^credentials-file:' /etc/cloudflared/config.yml | awk '{print $2}' | head -1)
-    # 嘗試從 config.yml 現有 hostname 推算主網域
-    EXIST_HOST=$(grep -E '^  - hostname:' /etc/cloudflared/config.yml | awk '{print $3}' | head -1)
-    [ -n "$EXIST_HOST" ] && SAVED_DOMAIN=${EXIST_HOST#*.}
-fi
-
-[ -z "$TUNNEL_ID" ] && error "無法讀取 Tunnel UUID"
-[ ! -f "$CRED_FILE" ] && error "憑證檔不存在: $CRED_FILE"
-
-log "Tunnel UUID : $TUNNEL_ID"
-[ -n "$SAVED_DOMAIN" ] && log "偵測到主網域: $SAVED_DOMAIN"
-
-# ========== 2. 互動輸入（可留空自動沿用/生成）==========
 echo ""
-if [ -n "$SAVED_DOMAIN" ]; then
-    read -p "請輸入主網域（直接回車沿用 $SAVED_DOMAIN）: " INPUT_DOMAIN
-    ROOT_DOMAIN=${INPUT_DOMAIN:-$SAVED_DOMAIN}
-else
-    read -p "請輸入主網域（例如 yourdomain.com 或 jake712.eu.cc）: " ROOT_DOMAIN
-fi
-[ -z "$ROOT_DOMAIN" ] && error "主網域不可為空"
 
-# 子網域前綴（可自訂）
-read -p "VLESS 子網域前綴（預設 v）: " VLESS_PREFIX
-VLESS_PREFIX=${VLESS_PREFIX:-v}
-read -p "XHTTP 子網域前綴（預設 x）: " XHTTP_PREFIX
-XHTTP_PREFIX=${XHTTP_PREFIX:-x}
-read -p "Naive 子網域前綴（預設 n）: " NAIVE_PREFIX
-NAIVE_PREFIX=${NAIVE_PREFIX:-n}
+read -p "請輸入 Tunnel 名稱 (預設 my-tunnel): " TUNNEL_NAME
+TUNNEL_NAME=${TUNNEL_NAME:-my-tunnel}
 
-VLESS_HOST="${VLESS_PREFIX}.${ROOT_DOMAIN}"
-XHTTP_HOST="${XHTTP_PREFIX}.${ROOT_DOMAIN}"
-NAIVE_HOST="${NAIVE_PREFIX}.${ROOT_DOMAIN}"
+read -p "請輸入對外網域 (例如 vps.yourdomain.com): " PUBLIC_HOSTNAME
+[ -z "$PUBLIC_HOSTNAME" ] && error "網域不可為空"
 
-# VLESS UUID（留空自動生成）
-read -p "請輸入 VLESS UUID（直接回車自動生成）: " VLESS_UUID
-if [ -z "$VLESS_UUID" ]; then
-    VLESS_UUID=$(cat /proc/sys/kernel/random/uuid)
-    log "已自動生成 UUID: $VLESS_UUID"
-fi
+read -p "請輸入 Xray 本地端口 (預設 8080): " XRAY_PORT
+XRAY_PORT=${XRAY_PORT:-8080}
 
-read -p "請輸入 WS 路徑（預設 /ws）: " WS_PATH
-WS_PATH=${WS_PATH:-/ws}
-read -p "請輸入 XHTTP 路徑（預設 /xhttp）: " XHTTP_PATH
-XHTTP_PATH=${XHTTP_PATH:-/xhttp}
-
-# NaiveProxy 帳密（自動生成）
-NAIVE_USER="admin"
-NAIVE_PASS=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
-log "NaiveProxy 帳密自動生成 → 帳號: $NAIVE_USER / 密碼: $NAIVE_PASS"
-
-VLESS_PORT=8081
-XHTTP_PORT=8082
-NAIVE_PORT=8083
+# 自動生成 UUID 與 WS path
+XRAY_UUID=$(/usr/bin/cloudflared --version >/dev/null 2>&1; \
+  [ -x /usr/bin/xray ] && /usr/bin/xray uuid || cat /proc/sys/kernel/random/uuid)
+WS_PATH="/$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 echo ""
 log "設定摘要："
-echo "  VLESS+WS  : https://$VLESS_HOST (本地埠 $VLESS_PORT, 路徑 $WS_PATH)"
-echo "  XHTTP     : https://$XHTTP_HOST (本地埠 $XHTTP_PORT, 路徑 $XHTTP_PATH)"
-echo "  NaiveProxy: https://$NAIVE_HOST (本地埠 $NAIVE_PORT)"
-echo "  VLESS UUID: $VLESS_UUID"
+echo "  Tunnel 名稱   : $TUNNEL_NAME"
+echo "  對外網域      : $PUBLIC_HOSTNAME"
+echo "  Xray 端口     : $XRAY_PORT"
+echo "  VLESS UUID    : $XRAY_UUID"
+echo "  WS Path       : $WS_PATH"
 echo ""
-read -p "確認並開始安裝？(y/n): " CONFIRM
+read -p "確認以上設定並開始安裝？ (y/n): " CONFIRM
 [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ] && error "已取消安裝"
 
-# ========== 3. 設定 DNS 路由 ==========
-log "設定 DNS 路由（自動覆蓋衝突記錄）..."
-for HOST in "$VLESS_HOST" "$XHTTP_HOST" "$NAIVE_HOST"; do
-    cloudflared tunnel route dns --overwrite-dns "$TUNNEL_ID" "$HOST" >/dev/null 2>&1 \
-        || cloudflared tunnel route dns "$TUNNEL_ID" "$HOST" \
-        || warn "$HOST DNS 路由失敗，請到 Dashboard 手動建立 CNAME → $TUNNEL_ID.cfargotunnel.com（開啟 Proxied）"
-done
-log "DNS 路由完成"
+# ========== 步驟 1/8：下載 cloudflared ==========
+log "步驟 1/8：下載 cloudflared..."
+if [ -x /usr/bin/cloudflared ]; then
+    warn "cloudflared 已存在，跳過"
+else
+    wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/bin/cloudflared \
+        || error "cloudflared 下載失敗"
+    chmod +x /usr/bin/cloudflared
+fi
+cloudflared --version || error "cloudflared 執行失敗"
 
-# ========== 4. 安裝 Xray ==========
-log "步驟 4/9：安裝 Xray-core..."
-ARCH=$(uname -m)
-case "$ARCH" in
-    x86_64)  XRAY_ARCH="64" ; CADDY_ARCH="linux-amd64" ;;
-    aarch64) XRAY_ARCH="arm64-v8a" ; CADDY_ARCH="linux-arm64" ;;
-    *) error "不支援的架構: $ARCH" ;;
-esac
+# ========== 步驟 2/8：下載安裝 Xray ==========
+log "步驟 2/8：安裝 Xray-core..."
+if [ -x /usr/bin/xray ]; then
+    warn "xray 已存在，跳過"
+else
+    XRAY_VER=$(wget -qO- https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -oE '"tag_name": *"[^"]+"' | cut -d'"' -f4)
+    wget -q https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-64.zip -O /tmp/xray.zip \
+        || error "Xray 下載失敗"
+    apk add --no-cache unzip >/dev/null 2>&1 || true
+    unzip -o /tmp/xray.zip -d /tmp/xray >/dev/null
+    mv /tmp/xray/xray /usr/bin/xray
+    chmod +x /usr/bin/xray
+    mkdir -p /usr/local/share/xray /etc/xray
+    mv /tmp/xray/geoip.dat /tmp/xray/geosite.dat /usr/local/share/xray/ 2>/dev/null || true
+fi
+/usr/bin/xray version || error "xray 執行失敗"
 
-mkdir -p /tmp/xray /usr/local/bin/xray /usr/local/etc/xray
-XRAY_URL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${XRAY_ARCH}.zip"
-wget -qO /tmp/xray/xray.zip "$XRAY_URL" || error "Xray 下載失敗: $XRAY_URL"
-command -v unzip >/dev/null || apk add unzip >/dev/null
-unzip -o /tmp/xray/xray.zip xray -d /tmp/xray >/dev/null || unzip -o /tmp/xray/xray.zip -d /tmp/xray >/dev/null
-mv /tmp/xray/xray /usr/local/bin/xray/xray
-chmod +x /usr/local/bin/xray/xray
-rm -rf /tmp/xray
-log "Xray 已安裝: $(/usr/local/bin/xray/xray version | head -1)"
+# ========== 步驟 3/8：登入 Cloudflare ==========
+log "步驟 3/8：登入 Cloudflare..."
+log "請將終端顯示的網址複製到本機瀏覽器完成授權。"
+cloudflared tunnel login || error "登入失敗"
 
-# ========== 5. 生成 Xray 設定 ==========
-log "步驟 5/9：生成 Xray 設定..."
-cat > /usr/local/etc/xray/config.json << EOF
+# ========== 步驟 4/8：建立 Tunnel ==========
+log "步驟 4/8：建立 Tunnel '$TUNNEL_NAME'..."
+CREATE_OUTPUT=$(cloudflared tunnel create "$TUNNEL_NAME" 2>&1) || error "建立 Tunnel 失敗: $CREATE_OUTPUT"
+TUNNEL_ID=$(echo "$CREATE_OUTPUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)
+[ -z "$TUNNEL_ID" ] && error "無法取得 Tunnel UUID"
+CREDENTIALS_FILE="/root/.cloudflared/${TUNNEL_ID}.json"
+[ ! -f "$CREDENTIALS_FILE" ] && error "找不到憑證檔"
+log "Tunnel ID: $TUNNEL_ID"
+
+# ========== 步驟 5/8：設定 DNS ==========
+log "步驟 5/8：設定 DNS 路由 $PUBLIC_HOSTNAME..."
+cloudflared tunnel route dns "$TUNNEL_NAME" "$PUBLIC_HOSTNAME" 2>/dev/null \
+    || cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$PUBLIC_HOSTNAME" \
+    || warn "DNS 可能有衝突，請到 Cloudflare Dashboard 手動確認"
+
+# ========== 步驟 6/8：生成 Xray 配置 (VLESS+WS) ==========
+log "步驟 6/8：生成 Xray 配置..."
+cat > /etc/xray/config.json << EOF
 {
-  "inbounds": [
-    {
-      "tag": "vless-ws",
-      "port": $VLESS_PORT,
-      "listen": "127.0.0.1",
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "$VLESS_UUID", "flow": "" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "wsSettings": { "path": "$WS_PATH" }
-      }
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": $XRAY_PORT,
+    "protocol": "vless",
+    "settings": {
+      "clients": [{ "id": "$XRAY_UUID", "level": 0 }],
+      "decryption": "none"
     },
-    {
-      "tag": "vless-xhttp",
-      "port": $XHTTP_PORT,
-      "listen": "127.0.0.1",
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "$VLESS_UUID", "flow": "" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "xhttpSettings": {
-          "path": "$XHTTP_PATH",
-          "mode": "split"
-        }
-      }
+    "streamSettings": {
+      "network": "ws",
+      "wsSettings": { "path": "$WS_PATH" }
     }
+  }],
+  "outbounds": [
+    { "protocol": "freedom" },
+    { "protocol": "blackhole", "tag": "block" }
   ],
-  "outbounds": [{ "protocol": "freedom" }]
-}
-EOF
-
-# ========== 6. 安裝 Caddy + NaiveProxy ==========
-log "步驟 6/9：安裝 Caddy（含 forwardproxy 外掛）..."
-CADDY_URL="https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddyserver%2Fforwardproxy"
-[ "$ARCH" = "aarch64" ] && CADDY_URL="https://caddyserver.com/api/download?os=linux&arch=arm64&p=github.com%2Fcaddyserver%2Fforwardproxy"
-wget -qO /usr/bin/caddy "$CADDY_URL" || error "Caddy 下載失敗"
-chmod +x /usr/bin/caddy
-
-mkdir -p /etc/caddy
-cat > /etc/caddy/Caddyfile << EOF
-:$NAIVE_PORT
-{
-  route {
-    forwardproxy {
-      basicauth $NAIVE_USER $NAIVE_PASS
-      hide_ip
-      hide_version
-      probe_resistance
-    }
+  "routing": {
+    "rules": [{ "type": "field", "ip": ["geoip:private"], "outboundTag": "block" }]
   }
 }
 EOF
+log "Xray 配置已寫入 /etc/xray/config.json"
 
-# ========== 7. 更新 Tunnel config.yml ==========
-log "步驟 7/9：更新 /etc/cloudflared/config.yml..."
-cp /etc/cloudflared/config.yml /etc/cloudflared/config.yml.bak.$(date +%s)
+# ========== 步驟 7/8：生成 cloudflared 配置 + 服務 ==========
+log "步驟 7/8：配置 cloudflared..."
+mkdir -p /etc/cloudflared
+cp "$CREDENTIALS_FILE" /etc/cloudflared/
 
 cat > /etc/cloudflared/config.yml << EOF
 tunnel: $TUNNEL_ID
-credentials-file: $CRED_FILE
-
+credentials-file: /etc/cloudflared/${TUNNEL_ID}.json
 ingress:
-  - hostname: $VLESS_HOST
-    service: http://localhost:$VLESS_PORT
-  - hostname: $XHTTP_HOST
-    service: http://localhost:$XHTTP_PORT
-  - hostname: $NAIVE_HOST
-    service: http://localhost:$NAIVE_PORT
+  - hostname: $PUBLIC_HOSTNAME
+    service: http://127.0.0.1:$XRAY_PORT
   - service: http_status:404
 EOF
 
-# ========== 8. 建立 OpenRC 服務 ==========
-log "步驟 8/9：建立 OpenRC 服務..."
+cat > /etc/init.d/cloudflared << 'EOF'
+#!/sbin/openrc-run
+name="cloudflared"
+description="Cloudflare Tunnel daemon"
+command="/usr/bin/cloudflared"
+command_args="tunnel --config /etc/cloudflared/config.yml run"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+depend() { need net; use logger dns; }
+EOF
+chmod +x /etc/init.d/cloudflared
+
 cat > /etc/init.d/xray << 'EOF'
 #!/sbin/openrc-run
 name="xray"
-description="Xray proxy (VLESS+WS/XHTTP)"
-command="/usr/local/bin/xray/xray"
-command_args="run -c /usr/local/etc/xray/config.json"
+description="Xray VLESS+WS daemon"
+command="/usr/bin/xray"
+command_args="run -config /etc/xray/config.json"
 command_background="yes"
 pidfile="/run/${RC_SVCNAME}.pid"
 depend() { need net; }
 EOF
+chmod +x /etc/init.d/xray
 
-cat > /etc/init.d/caddy << 'EOF'
-#!/sbin/openrc-run
-name="caddy"
-description="Caddy (NaiveProxy)"
-command="/usr/bin/caddy"
-command_args="run --config /etc/caddy/Caddyfile"
-command_background="yes"
-pidfile="/run/${RC_SVCNAME}.pid"
-depend() { need net; }
-EOF
-
-chmod +x /etc/init.d/xray /etc/init.d/caddy
+# ========== 步驟 8/8：啟動服務 ==========
+log "步驟 8/8：啟動服務..."
 rc-update add xray default
-rc-update add caddy default
+rc-update add cloudflared default
+rc-service xray start    || error "xray 啟動失敗"
+rc-service cloudflared start || error "cloudflared 啟動失敗"
+rc-service xray status
+rc-service cloudflared status
 
-# ========== 9. 啟動服務 ==========
-log "步驟 9/9：啟動服務..."
-rc-service xray start || error "Xray 啟動失敗，檢查 /usr/local/etc/xray/config.json"
-rc-service caddy start || warn "Caddy 啟動失敗，NaiveProxy 可能不可用（VLESS 不受影響）"
-rc-service cloudflared restart || error "cloudflared 重啟失敗"
-
-# ========== 保存狀態檔 ==========
-cat > $INFO_FILE << EOF
-TUNNEL_ID=$TUNNEL_ID
-CRED_FILE=$CRED_FILE
-PUBLIC_HOSTNAME=$VLESS_HOST
-ROOT_DOMAIN=$ROOT_DOMAIN
-EOF
-
-# ========== 生成分享連結 ==========
-VLESS_WS_LINK="vless://${VLESS_UUID}@${VLESS_HOST}:443?encryption=none&security=tls&type=ws&host=${VLESS_HOST}&path=${WS_PATH}#VLESS-WS-${VLESS_HOST}"
-VLESS_XHTTP_LINK="vless://${VLESS_UUID}@${XHTTP_HOST}:443?encryption=none&security=tls&type=xhttp&host=${XHTTP_HOST}&path=${XHTTP_PATH}&mode=split#XHTTP-${XHTTP_HOST}"
-NAIVE_LINK="https://${NAIVE_USER}:${NAIVE_PASS}@${NAIVE_HOST}:443#NaiveProxy-${NAIVE_HOST}"
-
-# ========== 完成 ==========
+# ========== 完成輸出 ==========
 echo ""
 echo -e "${GREEN}============================================${NC}"
-echo -e "${GREEN}           🎉 安裝完成！                   ${NC}"
+echo -e "${GREEN}  🎉 安裝完成！VLESS+WS+TLS 已就緒 ${NC}"
 echo -e "${GREEN}============================================${NC}"
 echo ""
-echo -e "  📌 ${BLUE}VLESS + WS + TLS${NC}"
-echo -e "     地址: $VLESS_HOST   埠: 443"
-echo -e "     UUID: $VLESS_UUID   路徑: $WS_PATH   傳輸: ws   TLS: 開啟"
+echo -e "${CYAN}📋 客戶端連線資訊（複製到 V2rayN / Clash / Streisand）:${NC}"
+echo -e "────────────────────────────────────────"
+echo -e "  協議     : VLESS"
+echo -e "  地址     : ${BLUE}$PUBLIC_HOSTNAME${NC}"
+echo -e "  端口     : ${BLUE}443${NC}"
+echo -e "  UUID     : ${BLUE}$XRAY_UUID${NC}"
+echo -e "  傳輸     : WebSocket"
+echo -e "  TLS      : 開啟 (Cloudflare 自動憑證)"
+echo -e "  WS Path  : ${BLUE}$WS_PATH${NC}"
+echo -e "────────────────────────────────────────"
 echo ""
-echo -e "  📌 ${BLUE}VLESS + XHTTP${NC}"
-echo -e "     地址: $XHTTP_HOST   埠: 443"
-echo -e "     UUID: $VLESS_UUID   路徑: $XHTTP_PATH   模式: split"
+echo -e "🔗 VLESS 分享連結:"
+echo -e "${CYAN}vless://$XRAY_UUID@$PUBLIC_HOSTNAME:443?encryption=none&security=tls&type=ws&path=$WS_PATH#CF-Tunnel-Xray${NC}"
 echo ""
-echo -e "  📌 ${BLUE}NaiveProxy${NC}"
-echo -e "     地址: $NAIVE_HOST   埠: 443"
-echo -e "     帳號: $NAIVE_USER   密碼: $NAIVE_PASS"
+echo -e "🔧 管理指令:"
+echo -e "  xray         : ${YELLOW}rc-service xray restart${NC}"
+echo -e "  cloudflared  : ${YELLOW}rc-service cloudflared restart${NC}"
+echo -e "  查看日誌     : ${YELLOW}tail -f /var/log/messages | grep -E 'xray|cloudflared'${NC}"
 echo ""
-echo -e "  🔗 ${GREEN}分享連結（可直接匯入 v2rayNG / NekoBox / Clash）:${NC}"
-echo ""
-echo -e "     $VLESS_WS_LINK"
-echo ""
-echo -e "     $VLESS_XHTTP_LINK"
-echo ""
-echo -e "     $NAIVE_LINK"
-echo ""
-echo -e "  📁 設定檔:"
-echo -e "     Xray  : /usr/local/etc/xray/config.json"
-echo -e "     Caddy : /etc/caddy/Caddyfile"
-echo -e "     Tunnel: /etc/cloudflared/config.yml"
-echo -e "     狀態檔 : $INFO_FILE"
-echo ""
-echo -e "  🔧 管理指令: rc-service {xray|caddy|cloudflared} {start|stop|restart|status}"
-echo ""
-echo -e "  ⚠️  請確認 Cloudflare Dashboard 已開啟:"
-echo -e "     Network → WebSockets: ON   Network → gRPC: ON"
-echo ""
+echo -e "⚠️  若無法連線，請檢查:"
+echo -e "  1. Cloudflare SSL 模式設為 ${YELLOW}Full${NC}（Dashboard → SSL/TLS）"
+echo -e "  2. 域名已正確代理（橘色雲朵開啟）"
+echo -e "  3. 防火牆沒擋 443（Cloudflare Tunnel 不需開本地端口）"
