@@ -211,7 +211,7 @@ echo " 純連結列表（無註釋，方便批量導入）"
 echo "=========================================="
 mklink "$PUBLIC_HOSTNAME" "$REMARK-域名"
 for ip in $CF_IPS; do mklink "$ip" "$REMARK-$ip"; done
-} | tee "$RESULT_FILE" > /dev/null
+} | tee "$RESULT_FILE" 
 
 # ================= 測通檢查 =================
 echo ""
