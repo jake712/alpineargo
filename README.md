@@ -10,5 +10,5 @@ Cloudflare Dashboard 必須開啟：
 
 
 ```
-wget -qO- https://raw.githubusercontent.com/jake712/alpineargo/main/argo.sh && sh argo.sh
+bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/alpineargo/main/3.sh )
 ```
