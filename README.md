@@ -11,3 +11,7 @@ Cloudflare Dashboard 必須開啟：
 ```
 bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/alpineargo/main/3.sh )
 ```
+如果vps重開機，關閉了argo tunnel 可用這指令重開
+```
+xset restart
+```
