@@ -15,3 +15,13 @@ bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/alpineargo/main/3
 ```
 xset restart
 ```
+如果小內存vps常死機可試試 
+```
+cat << 'EOF' | crontab -
+*/2 * * * * /usr/local/bin/xwatch
+3 4 * * * : > /var/log/xray.log
+3 4 * * * : > /var/log/cloudflared.err
+3 4 * * * : > /var/log/cloudflared.log
+EOF
+```
+
