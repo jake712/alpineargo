@@ -24,4 +24,5 @@ cat << 'EOF' | crontab -
 3 4 * * * : > /var/log/cloudflared.log
 EOF
 ```
+優選IP:https://cleanip.io/cf-best-ip
 
